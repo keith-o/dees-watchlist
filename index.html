@@ -171,10 +171,18 @@ h2.lions { color: var(--lions); border-color: var(--lions); }
 .waiting { border-top: 2px dashed var(--line); padding: 14px 18px 16px; color: var(--muted); }
 
 .actions { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 0 18px 18px; margin-top: auto; }
-.watch[aria-pressed="true"] { background: var(--turf); border-color: var(--turf); color: var(--turf-ink); }
 .remove { color: var(--muted); }
-.game.seen { border-style: dashed; }
-.game.seen > :not(.actions) { opacity: 0.6; }
+.actions .remove:only-child { grid-column: 1 / -1; }
+
+/* Watched and removed games: one short row each. */
+.rows { display: grid; gap: 10px; }
+.row {
+  display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 16px;
+  background: var(--surface); border: 2px solid var(--line); border-radius: 12px;
+}
+.row > div { flex: 1; min-width: 0; line-height: 1.35; overflow-wrap: break-word; }
+.row .sub { color: var(--muted); font-size: 0.95rem; }
+.row button { flex: none; }
 
 .empty { color: var(--muted); background: var(--surface); border: 2px dashed var(--line); border-radius: var(--radius); padding: 20px; }
 footer { color: var(--muted); font-size: 0.9rem; max-width: 60ch; }
@@ -195,7 +203,7 @@ body { padding-bottom: 110px; }
 <div class="wrap">
   <header>
     <h1>Dee&rsquo;s <span>Watchlist</span></h1>
-    <p class="lede">College football and Lions games on DIRECTV, with hints about which ones were exciting. No final scores.</p>
+    <p class="lede">Are you ready for some football?</p>
   </header>
 
   <div class="controls">
@@ -213,11 +221,14 @@ body { padding-bottom: 110px; }
   <div id="status" class="status" role="status">Loading games…</div>
   <button id="retry" class="retry" type="button" hidden>Try again</button>
   <main id="games"></main>
-  <button id="restore" class="restore" type="button" hidden></button>
+  <section>
+    <button id="restore" class="restore" type="button" aria-controls="removedList" aria-expanded="false" hidden></button>
+    <div id="removedList" class="rows" hidden></div>
+  </section>
   <div id="toast" class="toast" role="status" hidden><span id="toastText"></span><button id="undo" type="button">Undo</button></div>
 
   <footer>
-    Scores come from ESPN. "Points" is both teams' points added together, rounded down to the nearest 10. Quarters without a touchdown count only the four regular quarters.
+    Scores come from ESPN. "Points" is both teams' points added together, rounded down to the nearest 5. Quarters without a touchdown count only the four regular quarters.
     Games streaming only on ESPN+, Peacock, Prime Video, Netflix and similar apps are left out.
   </footer>
 </div>
@@ -261,16 +272,32 @@ window.addEventListener("storage", (e) => {
   if (e.key === "marks" || e.key === null) { readMarks(); render(); }
 });
 const markKey = (g) => `${g.league}:${g.id}`;
-function setMark(g, value) {
-  if (value) marks[markKey(g)] = value; else delete marks[markKey(g)];
-  store.set("marks", JSON.stringify(marks));
-  // Redrawing replaces the button just pressed; hand keyboard focus to its replacement.
-  const hadFocus = $("games").contains(document.activeElement);
-  render();
-  if (hadFocus) {
-    const same = [...document.querySelectorAll(".game")].find((el) => el.dataset.key === markKey(g));
-    (same ? same.querySelector(".watch") : $("undo")).focus({ preventScroll: true });
+// Marks keep the order they were made in, so re-marking a game moves it to the end.
+function setMarks(games, value) {
+  for (const g of games) {
+    delete marks[markKey(g)];
+    if (value) marks[markKey(g)] = value;
   }
+  store.set("marks", JSON.stringify(marks));
+}
+
+// Move games between the queue (null), Watched ("w") and Removed ("r"), with an Undo.
+// anchor: the id of an element to hold still, for when cards appear above the button tapped.
+function moveGames(games, value, text, anchor) {
+  const before = new Map(games.map((g) => [g, marks[markKey(g)] || null]));
+  const top = () => (anchor && $(anchor) && !$(anchor).hidden ? $(anchor).getBoundingClientRect().top : null);
+  const hadFocus = $("games").contains(document.activeElement) || $("removedList").contains(document.activeElement);
+  const was = top();
+  setMarks(games, value);
+  render();
+  const now = top();
+  if (was !== null && now !== null) window.scrollBy(0, now - was);
+  showToast(text, () => {
+    for (const [g, mark] of before) setMarks([g], mark);
+    render();
+  });
+  // The button just pressed is gone; hand keyboard focus to Undo.
+  if (hadFocus) $("undo").focus({ preventScroll: true });
 }
 
 // A short message along the bottom with an Undo button, for taps that hide something.
@@ -670,12 +697,15 @@ function teamRow(t, showWin) {
   );
 }
 
+// Both teams' points together, rounded down to the nearest 5 so the score stays a secret.
+const roundedPoints = (g) => Math.floor(g.teams.reduce((s, t) => s + t.score, 0) / 5) * 5;
+const pointsText = (g) => (roundedPoints(g) ? `${roundedPoints(g)}+` : "Under 5");
+
 function card(g) {
   const ch = channelLabel(g);
   const [away, home] = g.teams;
   const showWin = g.completed;
-  const seen = marks[markKey(g)] === "w";
-  const el = h("article", { "data-key": markKey(g), class: "game" + (isMine(g) ? " mine" : "") + (seen ? " seen" : "") },
+  const el = h("article", { class: "game" + (isMine(g) ? " mine" : "") },
     h("div", { class: "meta" },
       h("span", { class: "tags" },
         h("span", { class: "channel" }, ch),
@@ -688,8 +718,6 @@ function card(g) {
   );
 
   if (g.completed) {
-    const total = g.teams.reduce((s, t) => s + t.score, 0);
-    const rounded = Math.floor(total / 10) * 10;
     const qBox = h("dd", null);
     const missing = g.details?.missing;
     if (missing) {
@@ -703,7 +731,7 @@ function card(g) {
     }
     el.append(h("dl", { class: "facts" },
       h("dt", null, "Points"),
-      h("dd", null, h("span", { class: "total" }, rounded ? `${rounded}+` : "Under 10")),
+      h("dd", null, h("span", { class: "total" }, pointsText(g))),
       h("dt", null, "TDs"),
       qBox,
     ));
@@ -719,18 +747,32 @@ function card(g) {
     el.append(h("div", { class: "waiting" }, g.statusText || "No result"));
   }
 
-  const teamsText = `${away.short} at ${home.short}`;
-  const watchBtn = h("button", { type: "button", class: "watch", "aria-pressed": seen ? "true" : "false",
-    "aria-label": `${seen ? "Unmark" : "Mark"} ${teamsText} as watched` }, seen ? "\u2713 Watched" : "Mark watched");
-  watchBtn.addEventListener("click", () => setMark(g, seen ? null : "w"));
+  const teamsText = matchup(g);
   const removeBtn = h("button", { type: "button", class: "remove", "aria-label": `Remove ${teamsText}` }, "Remove");
-  removeBtn.addEventListener("click", () => {
-    const before = marks[markKey(g)] || null;
-    showToast(`Removed ${teamsText}.`, () => setMark(g, before)); // first, so Undo can take focus
-    setMark(g, "r");
-  });
+  removeBtn.addEventListener("click", () => moveGames([g], "r", `Removed ${teamsText}.`));
+  let watchBtn = null;
+  if (g.completed || g.state === "in") { // nothing to have watched before kickoff
+    watchBtn = h("button", { type: "button", class: "watch", "aria-label": `Mark ${teamsText} as watched` }, "Mark watched");
+    watchBtn.addEventListener("click", () => moveGames([g], "w", `Moved ${teamsText} to Watched.`));
+  }
   el.append(h("div", { class: "actions" }, watchBtn, removeBtn));
   return el;
+}
+
+const matchup = (g) => `${g.teams[0].short} ${g.neutral ? "vs" : "at"} ${g.teams[1].short}`;
+
+// The short form of a game, for the Watched and Removed lists.
+function row(g, buttonText, anchor) {
+  const [away, home] = g.teams;
+  const name = (t) => [t.short, g.completed && t.winner ? h("span", { class: "win", title: "Winner", "aria-label": "Winner" }, "W") : null];
+  const points = !g.completed ? "" : ` \u00b7 ${pointsText(g)} points`;
+  const btn = h("button", { type: "button", "aria-label": `${buttonText}: ${matchup(g)}` }, buttonText);
+  btn.addEventListener("click", () => moveGames([g], null, `${matchup(g)} is back in your list.`, anchor));
+  return h("div", { class: "row" },
+    h("div", null,
+      h("strong", null, name(away), g.neutral ? " vs " : " at ", name(home)),
+      h("div", { class: "sub" }, fmtShort(g.date, dayZone(g)) + points)),
+    btn);
 }
 
 let lastGames = [];
@@ -742,47 +784,66 @@ const HER_TEAMS = new Set(["252", "130", "2483", "26", "9"]);
 const isPinned = (t) => HER_TEAMS.has(String(t.id));
 const isMine = (g) => g.league === "nfl" || g.teams.some(isPinned);
 
-// Finished games first, most points to fewest (by the rounded number, so the order
-// gives nothing extra away, plus the upset boost), then games in progress, then upcoming by kickoff.
+// The queue: most points to fewest (by the rounded number, so the order gives nothing
+// extra away, plus the upset boost).
 function byPoints(a, b) {
-  const rank = (g) => (g.completed ? 0 : g.state === "in" ? 1 : 2);
-  if (rank(a) !== rank(b)) return rank(a) - rank(b);
-  if (a.completed) {
-    const pts = (g) => Math.floor(g.teams.reduce((s, t) => s + t.score, 0) / 10) * 10
-      + (UPSET_BOOST[g.details?.upset] || 0);
-    if (pts(a) !== pts(b)) return pts(b) - pts(a);
-  }
-  return a.date - b.date;
+  const pts = (g) => roundedPoints(g) + (UPSET_BOOST[g.details?.upset] || 0);
+  return pts(b) - pts(a) || a.date - b.date;
 }
+// Coming up: games being played now, then by kickoff.
+const byKickoff = (a, b) => (b.state === "in") - (a.state === "in") || a.date - b.date;
+
+let removedOpen = false; // is the Removed list unfolded?
+
 function render() {
   if (!shownWeek) return; // still loading, or showing an error: leave that message up
   const main = $("games");
   main.replaceChildren();
   const rankedOnly = $("ranked").checked;
-  const removed = lastGames.filter((g) => marks[markKey(g)] === "r");
-  const games = lastGames.filter((g) => marks[markKey(g)] !== "r").sort(byPoints);
+  const markOf = (g) => marks[markKey(g)];
+  const order = Object.keys(marks);
+  const newestFirst = (a, b) => order.indexOf(markKey(b)) - order.indexOf(markKey(a));
+  const watched = lastGames.filter((g) => markOf(g) === "w").sort(newestFirst);
+  const removed = lastGames.filter((g) => markOf(g) === "r").sort(newestFirst);
 
-  const mine = games.filter(isMine);
-  if (mine.length) {
-    main.append(h("section", null, h("h2", { class: "lions" }, "My teams"), h("div", { class: "grid" }, mine.map(card))));
+  const unmarked = lastGames.filter((g) => !markOf(g));
+  const shown = unmarked.filter((g) => isMine(g) || !rankedOnly || g.teams.some((t) => t.rank));
+  const queue = shown.filter((g) => g.completed).sort(byPoints);
+  const coming = shown.filter((g) => !g.completed).sort(byKickoff);
+
+  const section = (title, attrs, list, cls = "grid") => list.length
+    && main.append(h("section", null, h("h2", attrs, title), h("div", { class: cls }, list)));
+  section("My teams", { class: "lions" }, queue.filter(isMine).map(card));
+  section(rankedOnly ? "Top 25 games" : "All other games", null, queue.filter((g) => !isMine(g)).map(card));
+  if (!queue.length) {
+    const hidden = unmarked.length > shown.length;
+    const text = hidden ? "No Top 25 games left to watch. Turn off \u201cTop 25 only\u201d to see the rest."
+      : lastGames.some((g) => g.completed) ? "You\u2019re all caught up!"
+      : coming.length ? "No games have finished yet this week."
+      : lastGames.length ? "Nothing left on your list this week."
+      : "No games on DIRECTV this week.";
+    main.append(h("div", { class: "empty" }, text));
   }
-  const rest = games.filter((g) => !isMine(g) && (!rankedOnly || g.teams.some((t) => t.rank)));
-  if (rest.length) {
-    main.append(h("section", null, h("h2", null, rankedOnly ? "Top 25 games" : "All other games"), h("div", { class: "grid" }, rest.map(card))));
-  }
-  if (!mine.length && !rest.length) {
-    main.append(h("div", { class: "empty" }, rankedOnly
-      ? "No Top 25 games on DIRECTV this week. Turn off \u201cTop 25 only\u201d to see the rest."
-      : "No games on DIRECTV this week."));
-  }
-  const done = games.filter((g) => g.completed).length;
+  section("Coming up", null, coming.map(card));
+  section("Watched", { id: "watchedHead" }, watched.map((g) => row(g, "Watch again", "watchedHead")), "rows");
+
   $("status").className = "status";
-  const watched = games.filter((g) => marks[markKey(g)] === "w").length;
-  $("status").textContent = `${games.length} game${games.length === 1 ? "" : "s"} on DIRECTV · ${done} finished · ${watched} watched`
-    + (lastGames.lionsFailed ? " · The Lions schedule didn't load." : "");
+  $("status").textContent = `${queue.length} to watch \u00b7 ${watched.length} watched`
+    + (coming.length ? ` \u00b7 ${coming.length} coming up` : "")
+    + (lastGames.lionsFailed ? " \u00b7 The Lions schedule didn't load." : "");
   $("retry").hidden = !lastGames.lionsFailed;
-  $("restore").hidden = removed.length === 0;
-  $("restore").textContent = `Bring back ${removed.length} removed game${removed.length === 1 ? "" : "s"}`;
+
+  if (!removed.length) removedOpen = false;
+  $("restore").hidden = !removed.length;
+  $("restore").textContent = `${removedOpen ? "Hide" : "Show"} ${removed.length} removed game${removed.length === 1 ? "" : "s"}`;
+  $("restore").setAttribute("aria-expanded", String(removedOpen));
+  $("removedList").hidden = !removedOpen;
+  $("removedList").replaceChildren(...removed.map((g) => row(g, "Put back", "restore")));
+  if (removed.length > 1) {
+    const all = h("button", { type: "button", class: "restore" }, `Put back all ${removed.length}`);
+    all.addEventListener("click", () => moveGames(removed, null, `Put back ${removed.length} games.`, "restore"));
+    $("removedList").append(all);
+  }
 }
 
 const OFFLINE = "Couldn't reach ESPN. Check the internet connection, then try again.";
@@ -815,6 +876,8 @@ async function showWeek(i, { autoBack = false, quiet = false } = {}) {
     $("status").className = "status";
     $("status").textContent = "Loading games…";
     $("restore").hidden = true;
+    $("removedList").hidden = true;
+    removedOpen = false;
   }
   try {
     const games = await loadWeek(week, quiet ? null : (n, total) => {
@@ -914,11 +977,7 @@ for (const id of ["ranked"]) {
   $(id).checked = store.get(id) === "1";
   $(id).addEventListener("change", () => { store.set(id, $(id).checked ? "1" : "0"); render(); });
 }
-$("restore").addEventListener("click", () => {
-  for (const g of lastGames) if (marks[markKey(g)] === "r") delete marks[markKey(g)];
-  store.set("marks", JSON.stringify(marks));
-  render();
-});
+$("restore").addEventListener("click", () => { removedOpen = !removedOpen; render(); });
 start();
 </script>
 </body>
