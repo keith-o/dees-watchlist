@@ -97,6 +97,7 @@ select { min-width: 0; font-weight: 700; text-overflow: ellipsis; }
 
 .status { color: var(--muted); }
 .status.err { color: var(--gold); font-weight: 700; }
+.retry { width: 100%; border-color: var(--turf); }
 .restore { min-height: 56px; width: 100%; color: var(--muted); border-style: dashed; }
 
 section { display: flex; flex-direction: column; gap: 14px; }
@@ -210,6 +211,7 @@ body { padding-bottom: 110px; }
 
 
   <div id="status" class="status" role="status">Loading games…</div>
+  <button id="retry" class="retry" type="button" hidden>Try again</button>
   <main id="games"></main>
   <button id="restore" class="restore" type="button" hidden></button>
   <div id="toast" class="toast" role="status" hidden><span id="toastText"></span><button id="undo" type="button">Undo</button></div>
@@ -248,12 +250,27 @@ const summaryCache = new Map();
 
 // What she has done with each card, kept in this browser: "w" = watched, "r" = removed.
 let marks = {};
-try { marks = JSON.parse(store.get("marks") || "{}") || {}; } catch { marks = {}; }
+function readMarks() {
+  let m = null;
+  try { m = JSON.parse(store.get("marks")); } catch {}
+  marks = m && typeof m === "object" && !Array.isArray(m) ? m : {};
+}
+readMarks();
+// Keep two open tabs in step, so one doesn't overwrite what was marked in the other.
+window.addEventListener("storage", (e) => {
+  if (e.key === "marks" || e.key === null) { readMarks(); render(); }
+});
 const markKey = (g) => `${g.league}:${g.id}`;
 function setMark(g, value) {
   if (value) marks[markKey(g)] = value; else delete marks[markKey(g)];
   store.set("marks", JSON.stringify(marks));
+  // Redrawing replaces the button just pressed; hand keyboard focus to its replacement.
+  const hadFocus = $("games").contains(document.activeElement);
   render();
+  if (hadFocus) {
+    const same = [...document.querySelectorAll(".game")].find((el) => el.dataset.key === markKey(g));
+    (same ? same.querySelector(".watch") : $("undo")).focus({ preventScroll: true });
+  }
 }
 
 // A short message along the bottom with an Undo button, for taps that hide something.
@@ -280,15 +297,21 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+// A request that never answers (weak signal, hotel wifi) is given up on, not waited on forever.
+const REQUEST_TIMEOUT = 20 * 1000;
 async function getJSON(url, tries = 2) {
   for (let i = 1; ; i++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT);
     try {
-      const r = await fetch(url);
+      const r = await fetch(url, { signal: ctl.signal });
       if (!r.ok) throw new Error(`ESPN answered ${r.status}`);
       return await r.json();
     } catch (err) {
       if (i >= tries) throw err;
       await new Promise((res) => setTimeout(res, 600 * i));
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
@@ -308,9 +331,13 @@ async function limited(fn) {
   }
 }
 
-function fmtDay(d) { return d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }); }
-function fmtTime(d) { return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); }
-function fmtShort(d) { return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }); }
+// The page is in English, so dates are too; rangeLabel relies on "Dec 14" order.
+function fmtDay(d, timeZone) { return d.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone }); }
+function fmtTime(d) { return d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }); }
+function fmtShort(d, timeZone) { return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone }); }
+// Before a kickoff time is set, ESPN fills in midnight Eastern. Farther west that's
+// the day before, so read those dates in Eastern time.
+const dayZone = (g) => (g.timeTBD ? "America/New_York" : undefined);
 
 function directvChannels(names) {
   return names.filter((n) => DIRECTV.has(String(n).trim().toUpperCase()));
@@ -337,12 +364,31 @@ function channelLabel(g) {
 
 // ---------- normalize ESPN events into one shape ----------
 
+// One malformed event shouldn't take the whole week down with it: skip it. If none of
+// them can be read, ESPN has changed something, and that is an error.
+function readGames(events, read) {
+  const games = [];
+  for (const ev of events) {
+    try {
+      const g = read(ev);
+      if (g.teams.length !== 2 || isNaN(g.date)) throw new Error("not a two-team game with a date");
+      games.push(g);
+    } catch (err) { console.warn("Skipped an ESPN event", ev?.id, err); }
+  }
+  if (events.length && !games.length) throw new Error("Couldn't read any of ESPN's games");
+  return games;
+}
+
+// A forfeited or called-off game can be marked "completed", but there's nothing to rate.
+const isFinished = (type) => type.completed === true && !/FORFEIT|CANCELED|POSTPONED/.test(type.name || "");
+const isTimeTBD = (ev, c) => (c.timeValid ?? ev.timeValid) === false;
+
 function fromScoreboard(ev, league) {
   const c = ev.competitions[0];
   const channels = (c.broadcasts || []).flatMap((b) => b.names || []);
   return {
     id: ev.id, league, date: new Date(ev.date), channels,
-    state: c.status.type.state, completed: c.status.type.completed,
+    state: c.status.type.state, completed: isFinished(c.status.type), timeTBD: isTimeTBD(ev, c),
     statusText: c.status.type.description, statusName: c.status.type.name,
     neutral: c.neutralSite === true,
     event: eventName(c.notes?.[0]?.headline),
@@ -376,7 +422,7 @@ function fromTeamSchedule(ev) {
   const channels = (c.broadcasts || []).map((b) => b.media?.shortName).filter(Boolean);
   return {
     id: ev.id, league: "nfl", date: new Date(ev.date), channels,
-    state: c.status.type.state, completed: c.status.type.completed,
+    state: c.status.type.state, completed: isFinished(c.status.type), timeTBD: isTimeTBD(ev, c),
     statusText: c.status.type.description, statusName: c.status.type.name,
     neutral: c.neutralSite === true, event: eventName(c.notes?.[0]?.headline),
     teams: c.competitors
@@ -395,19 +441,38 @@ function fromTeamSchedule(ev) {
 
 // ---------- data loading ----------
 
-async function loadCalendar() {
+// ESPN moves on to the next season in the winter, before the Super Bowl and months before
+// there's anything new to watch. Stay on the last season until the new one is this close.
+const SEASON_PREVIEW = 30 * 24 * 60 * 60 * 1000;
+const seasonOf = (d) => d.season?.year ?? d.leagues?.[0]?.season?.year;
+async function currentSeason() {
   const d = await getJSON(`${API}/college-football/scoreboard?groups=80`);
-  const year = d.season?.year;
+  const opens = (d.leagues?.[0]?.calendar || []).find((p) => p.value === "2")?.startDate;
+  if (new Date(opens) - Date.now() > SEASON_PREVIEW) {
+    const last = await getJSON(`${API}/college-football/scoreboard?groups=80&seasontype=3&week=1&dates=${seasonOf(d) - 1}&limit=400`).catch(() => null);
+    if (last?.leagues?.[0]?.calendar?.length) return last;
+  }
+  return d;
+}
+
+async function loadCalendar() {
+  const d = await currentSeason();
+  const year = seasonOf(d);
   // Lions playoff games can run past the bowl season (the Super Bowl is in February).
   const [post, lions] = await Promise.all([
     loadPostseason(year).catch(() => null),
     lionsSeason(year).catch(() => null),
   ]);
+  // Nothing below waits on the network, so the old week list is swapped out in one go.
+  // Loads still running for the old list are dropped.
+  loadToken++;
+  weeks = [];
   const lastLions = Math.max(0, ...(lions || []).map((g) => +g.date + DAY));
   for (const part of d.leagues?.[0]?.calendar || []) {
     if (part.value !== "2" && part.value !== "3") continue;
     for (const e of part.entries || []) {
       if (e.value === "999") continue; // the CFP is already inside "Bowls"
+      if (isNaN(new Date(e.startDate)) || isNaN(new Date(e.endDate))) continue;
       if (part.value === "3") { weeks.push(...bowlWeeks(e, year, lastLions)); continue; }
       weeks.push({
         label: e.label, detail: e.detail,
@@ -424,10 +489,14 @@ async function loadCalendar() {
     weeks = weeks.filter((w) => w.seasontype !== "3" || college.has(w) || nfl.has(w));
     for (const w of weeks) if (w.seasontype === "3" && !college.has(w)) w.label = "Lions";
   }
+}
+
+// The week we're in, or the latest one already started (between bowl weeks, say).
+function currentWeek() {
   const now = new Date();
-  // The week we're in, or the latest one already started (between bowl weeks, say).
-  weekIdx = 0;
-  weeks.forEach((w, i) => { if (w.start <= now) weekIdx = i; });
+  let idx = 0;
+  weeks.forEach((w, i) => { if (w.start <= now) idx = i; });
+  return idx;
 }
 
 // ESPN lists the whole postseason as one "week" running into late January. Split it
@@ -482,7 +551,7 @@ function loadPostseason(year) {
 
 async function loadCollege(w) {
   if (w.seasontype !== "3") {
-    const d = await getJSON(`${API}/college-football/scoreboard?groups=80&seasontype=${w.seasontype}&week=${w.week}&limit=400`);
+    const d = await getJSON(`${API}/college-football/scoreboard?groups=80&seasontype=${w.seasontype}&week=${w.week}&dates=${w.year}&limit=400`);
     return d.events || [];
   }
   const all = await loadPostseason(w.year);
@@ -496,7 +565,7 @@ async function loadWeek(w, onProgress) {
     loadCollege(w),
     loadLions(w).catch(() => { lionsFailed = true; return []; }),
   ]);
-  const college = events.map((e) => fromScoreboard(e, "college-football"));
+  const college = readGames(events, (e) => fromScoreboard(e, "college-football"));
   // Keep games on a DIRECTV channel, plus upcoming games whose channel isn't announced
   // yet (bowl games, flexed NFL games) so they don't vanish until it is.
   const games = [...lions, ...college].filter((g) =>
@@ -519,7 +588,7 @@ function lionsSeason(year) {
     lionsSeasonCache.set(year, Promise.all([
       getJSON(`${API}/nfl/teams/det/schedule?season=${year}&seasontype=2`),
       getJSON(`${API}/nfl/teams/det/schedule?season=${year}&seasontype=3`, 1).catch(() => ({})),
-    ]).then((parts) => parts.flatMap((d) => d.events || []).map(fromTeamSchedule),
+    ]).then((parts) => readGames(parts.flatMap((d) => d.events || []), fromTeamSchedule)).then((games) => games,
       (err) => { lionsSeasonCache.delete(year); throw err; }));
   }
   return lionsSeasonCache.get(year);
@@ -562,7 +631,9 @@ function upsetLevel(g, pickcenter) {
 // From a finished game's summary: quarters 1-4 with no touchdown by either team
 // (overtime ignored), and whether the result was an upset.
 async function gameDetails(g) {
-  const key = g.league + g.id;
+  // The score is part of the key so a corrected final is looked up again.
+  const total = g.teams.reduce((s, t) => s + t.score, 0);
+  const key = `${g.league}${g.id}:${total}`;
   if (!summaryCache.has(key)) {
     summaryCache.set(key, limited(() => getJSON(`${API}/${g.league}/summary?event=${g.id}`)).then((d) => {
       const plays = d.scoringPlays || [];
@@ -575,10 +646,11 @@ async function gameDetails(g) {
       // games sometimes have no plays or only some, and an empty list would wrongly
       // say "no touchdowns at all". ESPN sometimes drops an extra point or a field
       // goal; a gap under 6 can't be hiding a touchdown, so that's still fine.
-      const total = g.teams.reduce((s, t) => s + t.score, 0);
       const last = plays[plays.length - 1];
       const listed = last ? (Number(last.awayScore) || 0) + (Number(last.homeScore) || 0) : 0;
       const complete = total - listed >= 0 && total - listed < 6;
+      // Right after the final whistle the play list can lag the score; ask again next refresh.
+      if (!complete) summaryCache.delete(key);
       return {
         missing: complete ? [1, 2, 3, 4].filter((q) => !tdQuarters.has(q)) : null,
         upset: upsetLevel(g, d.pickcenter),
@@ -603,13 +675,13 @@ function card(g) {
   const [away, home] = g.teams;
   const showWin = g.completed;
   const seen = marks[markKey(g)] === "w";
-  const el = h("article", { class: "game" + (isMine(g) ? " mine" : "") + (seen ? " seen" : "") },
+  const el = h("article", { "data-key": markKey(g), class: "game" + (isMine(g) ? " mine" : "") + (seen ? " seen" : "") },
     h("div", { class: "meta" },
       h("span", { class: "tags" },
         h("span", { class: "channel" }, ch),
         g.details?.upset === "huge" ? h("span", { class: "upset huge" }, "Huge upset")
           : g.details?.upset === "upset" ? h("span", { class: "upset" }, "Upset") : null),
-      h("span", null, g.date.toLocaleDateString(undefined, { month: "short", day: "numeric" })),
+      h("span", null, fmtShort(g.date, dayZone(g))),
     ),
     g.event ? h("div", { class: "event" }, g.event) : null,
     h("div", { class: "teams" }, teamRow(away, showWin), h("div", { class: "at" }, g.neutral ? "vs" : "at"), teamRow(home, showWin)),
@@ -640,7 +712,9 @@ function card(g) {
   } else if (g.state === "pre" && /POSTPONED|CANCELED|SUSPENDED|DELAYED/.test(g.statusName || "")) {
     el.append(h("div", { class: "waiting" }, g.statusText));
   } else if (g.state === "pre") {
-    el.append(h("div", { class: "waiting" }, `Kicks off ${fmtDay(g.date)} at ${fmtTime(g.date)}.`));
+    el.append(h("div", { class: "waiting" }, g.timeTBD
+      ? `${fmtDay(g.date, dayZone(g))}. Kickoff time not announced yet.`
+      : `Kicks off ${fmtDay(g.date)} at ${fmtTime(g.date)}.`));
   } else {
     el.append(h("div", { class: "waiting" }, g.statusText || "No result"));
   }
@@ -652,14 +726,15 @@ function card(g) {
   const removeBtn = h("button", { type: "button", class: "remove", "aria-label": `Remove ${teamsText}` }, "Remove");
   removeBtn.addEventListener("click", () => {
     const before = marks[markKey(g)] || null;
+    showToast(`Removed ${teamsText}.`, () => setMark(g, before)); // first, so Undo can take focus
     setMark(g, "r");
-    showToast(`Removed ${teamsText}.`, () => setMark(g, before));
   });
   el.append(h("div", { class: "actions" }, watchBtn, removeBtn));
   return el;
 }
 
 let lastGames = [];
+let shownWeek = null; // weekKey() of the week whose cards are on screen, if any
 
 // ---------- her teams ----------
 // ESPN team ids: BYU, Michigan, Oregon, UCLA, Arizona State. The Lions are always hers too.
@@ -680,6 +755,7 @@ function byPoints(a, b) {
   return a.date - b.date;
 }
 function render() {
+  if (!shownWeek) return; // still loading, or showing an error: leave that message up
   const main = $("games");
   main.replaceChildren();
   const rankedOnly = $("ranked").checked;
@@ -703,13 +779,21 @@ function render() {
   $("status").className = "status";
   const watched = games.filter((g) => marks[markKey(g)] === "w").length;
   $("status").textContent = `${games.length} game${games.length === 1 ? "" : "s"} on DIRECTV · ${done} finished · ${watched} watched`
-    + (lastGames.lionsFailed ? " · The Lions schedule didn't load, so reload to try again." : "");
+    + (lastGames.lionsFailed ? " · The Lions schedule didn't load." : "");
+  $("retry").hidden = !lastGames.lionsFailed;
   $("restore").hidden = removed.length === 0;
   $("restore").textContent = `Bring back ${removed.length} removed game${removed.length === 1 ? "" : "s"}`;
 }
 
-const OFFLINE = "Couldn't reach ESPN. Check the internet connection, then reload the page.";
+const OFFLINE = "Couldn't reach ESPN. Check the internet connection, then try again.";
 let loadedAt = 0;
+const weekKey = (w) => `${w.year}:${+w.start}`;
+
+function showError(text) {
+  $("status").className = "status err";
+  $("status").textContent = text;
+  $("retry").hidden = false;
+}
 
 // quiet: a background refresh. It keeps the cards on screen, and if ESPN can't be
 // reached it leaves them there with a note instead of an empty page.
@@ -719,77 +803,111 @@ async function showWeek(i, { autoBack = false, quiet = false } = {}) {
   $("prev").disabled = i <= 0;
   $("next").disabled = i >= weeks.length - 1;
   const token = ++loadToken;
+  const week = weeks[i];
+  // Only stay quiet over this same week's cards, never over another week's.
+  if (shownWeek !== weekKey(week)) quiet = false;
+  $("retry").hidden = true;
   if (!quiet) {
     hideToast();
+    shownWeek = null;
+    lastGames = [];
+    $("games").replaceChildren();
     $("status").className = "status";
     $("status").textContent = "Loading games…";
     $("restore").hidden = true;
   }
   try {
-    const games = await loadWeek(weeks[i], quiet ? null : (n, total) => {
+    const games = await loadWeek(week, quiet ? null : (n, total) => {
       if (token === loadToken && total > 8) $("status").textContent = `Loading games… ${n} of ${total}`;
     });
     if (token !== loadToken) return;
     // Early in a week nothing has finished yet, so open on last week instead.
     if (autoBack && i > 0 && !games.some((g) => g.completed)) return showWeek(i - 1);
+    // A Lions hiccup during a background refresh shouldn't drop the Lions card on screen.
+    if (quiet && games.lionsFailed) games.push(...lastGames.filter((g) => g.league === "nfl"));
     lastGames = games;
+    shownWeek = weekKey(week);
     loadedAt = Date.now();
     render();
   } catch (e) {
     if (token !== loadToken) return;
-    $("status").className = "status err";
-    if (quiet && lastGames.length) {
-      $("status").textContent = "Couldn't refresh from ESPN, so these results may be out of date.";
-      return;
-    }
-    lastGames = [];
-    $("games").replaceChildren();
-    $("restore").hidden = true;
-    $("status").textContent = OFFLINE;
+    console.warn(e);
+    loadedAt = 0; // try again the next time she comes back to the page
+    showError(quiet ? "Couldn't refresh from ESPN, so these results may be out of date." : OFFLINE);
   }
 }
 
 // Coming back to the page (switching back to it, unlocking the phone) reloads the
 // week if it's been a few minutes. A home-screen app has no reload button.
 const STALE_AFTER = 5 * 60 * 1000;
+// A home-screen app can also stay open for weeks, so the list of weeks is rebuilt too.
+const CALENDAR_STALE_AFTER = 6 * 60 * 60 * 1000;
+let calendarAt = 0;
+let choseWeek = false; // she picked a week herself, so don't move her off it
+
 function refreshIfStale() {
   if (document.visibilityState !== "visible") return;
-  if (!started) { start(); return; }
-  if (Date.now() - loadedAt < STALE_AFTER) return;
+  if (calendarAt && Date.now() - loadedAt < STALE_AFTER) return;
+  refresh();
+}
+function refresh() {
   lionsSeasonCache.clear();
   postseasonCache.clear();
-  showWeek(weekIdx, { quiet: true });
+  if (Date.now() - calendarAt > CALENDAR_STALE_AFTER) start();
+  else showWeek(weekIdx, { quiet: true });
 }
 document.addEventListener("visibilitychange", refreshIfStale);
 window.addEventListener("pageshow", (e) => { if (e.persisted) refreshIfStale(); });
+window.addEventListener("online", refreshIfStale);
+$("retry").addEventListener("click", refresh);
 
-let started = false, starting = false;
+function pickWeek(i) {
+  if (!weeks[i]) return;
+  choseWeek = true;
+  showWeek(i);
+}
+$("week").addEventListener("change", () => pickWeek(Number($("week").value)));
+$("prev").addEventListener("click", () => pickWeek(weekIdx - 1));
+$("next").addEventListener("click", () => pickWeek(weekIdx + 1));
+
+// Load the list of weeks and open one. Runs at first, and again when the list is old.
+let starting = false;
 async function start() {
-  if (started || starting) return;
+  if (starting) return;
   starting = true;
+  $("retry").hidden = true;
+  if (!shownWeek) {
+    $("status").className = "status";
+    $("status").textContent = "Loading games…";
+  }
+  const oldWeeks = weeks;
   try {
     await loadCalendar();
-  } catch {
-    weeks = [];
-    $("status").className = "status err";
-    $("status").textContent = OFFLINE;
+  } catch (e) {
+    console.warn(e);
+    weeks = oldWeeks;
+    loadedAt = 0;
+    showError(shownWeek ? "Couldn't refresh from ESPN, so these results may be out of date." : OFFLINE);
     return;
   } finally {
     starting = false;
   }
   if (!weeks.length) {
+    weeks = oldWeeks;
+    if (shownWeek) return;
     $("status").className = "status";
     $("status").textContent = "ESPN hasn't posted a college football schedule yet. Check back closer to the season.";
     return;
   }
-  started = true;
+  calendarAt = Date.now();
+  const chosen = choseWeek && oldWeeks[weekIdx] ? weekKey(oldWeeks[weekIdx]) : null;
   $("week").disabled = false;
   $("week").replaceChildren(...weeks.map((w, i) => h("option", { value: String(i) },
     w.detail ? `${w.detail} · ${w.label}` : w.label)));
-  $("week").addEventListener("change", () => showWeek(Number($("week").value)));
-  $("prev").addEventListener("click", () => showWeek(weekIdx - 1));
-  $("next").addEventListener("click", () => showWeek(weekIdx + 1));
-  showWeek(weekIdx, { autoBack: true });
+  const kept = weeks.findIndex((w) => weekKey(w) === chosen);
+  if (kept >= 0) return showWeek(kept, { quiet: true });
+  choseWeek = false;
+  showWeek(currentWeek(), { autoBack: true, quiet: true });
 }
 
 for (const id of ["ranked"]) {
