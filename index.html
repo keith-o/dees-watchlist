@@ -814,7 +814,7 @@ function render() {
   const section = (title, attrs, list, cls = "grid") => list.length
     && main.append(h("section", null, h("h2", attrs, title), h("div", { class: cls }, list)));
   section("My teams", { class: "lions" }, queue.filter(isMine).map(card));
-  section(rankedOnly ? "Top 25 games" : "All other games", null, queue.filter((g) => !isMine(g)).map(card));
+  section(rankedOnly ? "Top 25 ready to watch" : "Ready to watch", null, queue.filter((g) => !isMine(g)).map(card));
   if (!queue.length) {
     const hidden = unmarked.length > shown.length;
     const text = hidden ? "No Top 25 games left to watch. Turn off \u201cTop 25 only\u201d to see the rest."
@@ -825,7 +825,7 @@ function render() {
     main.append(h("div", { class: "empty" }, text));
   }
   section("Coming up", null, coming.map(card));
-  section("Watched", { id: "watchedHead" }, watched.map((g) => row(g, "Watch again", "watchedHead")), "rows");
+  section("Watched", { id: "watchedHead" }, watched.map((g) => row(g, "Put back", "watchedHead")), "rows");
 
   $("status").className = "status";
   $("status").textContent = `${queue.length} to watch \u00b7 ${watched.length} watched`
